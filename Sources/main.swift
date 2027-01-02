@@ -1,4 +1,6 @@
 import AppKit
+import IOKit
+import IOKit.ps
 import SystemConfiguration
 typealias Dict = [String:Any]
 enum State:Int,CaseIterable {
@@ -138,15 +140,117 @@ func inspect(_ previous:Report?,_ force:Bool)->Report {
  guard let loc=trace?.split(separator:"\n").first(where:{$0.hasPrefix("loc=")})?.dropFirst(4),loc.count==2 else{return Report(state:.warning,reason:"暂时无法验证代理出口",detail:detail,stamp:Date())}
  return loc==region ? Report(state:.ok,reason:"出口地区已验证为 "+region,detail:detail,stamp:Date()) : Report(state:.warning,reason:"出口地区为 "+loc,detail:detail,stamp:Date())
 }
+struct MacBattery {
+ let percent: Int
+ let power: String
+ let cycles: Int?
+ var label: String { "电量  \(percent)%  ·  \(power)" }
+ func healthLabel(_ health: Int?) -> String {
+  [cycles.map { "循环 \($0) 次" }, health.map { "电池健康度 \($0)%" }]
+   .compactMap { $0 }.joined(separator:"  ·  ")
+ }
+ // IOPS Max Capacity is the charge scale, not the health percentage.
+ static func maximumCapacity(in data: Data) -> Int? {
+  guard let report = try? JSONSerialization.jsonObject(with:data) as? [String:[Dict]],
+        let records = report["SPPowerDataType"] else { return nil }
+  for record in records {
+   guard let info = record["sppower_battery_health_info"] as? Dict,
+         let value = info["sppower_battery_health_maximum_capacity"] else { continue }
+   let raw = String(describing:value).trimmingCharacters(in:.whitespacesAndNewlines)
+   let digits = raw.hasSuffix("%") ? String(raw.dropLast()) : raw
+   if let number = Int(digits.trimmingCharacters(in:.whitespaces)), (0...100).contains(number) {
+    return number
+   }
+  }
+  return nil
+ }
+ static func readHealth() -> Int? {
+  let process = Process(), output = Pipe()
+  process.executableURL = URL(fileURLWithPath:"/usr/sbin/system_profiler")
+  process.arguments = ["SPPowerDataType","-json","-timeout","12"]
+  process.standardOutput = output
+  process.standardError = FileHandle.nullDevice
+  do { try process.run() } catch { return nil }
+  let data = output.fileHandleForReading.readDataToEndOfFile()
+  process.waitUntilExit()
+  return process.terminationStatus == 0 ? maximumCapacity(in:data) : nil
+ }
+ private static func readCycles() -> Int? {
+  let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+  guard service != IO_OBJECT_NULL else { return nil }
+  defer { IOObjectRelease(service) }
+  guard let count = IORegistryEntryCreateCFProperty(service, "CycleCount" as CFString, nil, 0)?
+    .takeRetainedValue() as? Int, count >= 0 else { return nil }
+  return count
+ }
+ init?(_ source: Dict) {
+  guard source[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+        source[kIOPSIsPresentKey] as? Bool != false,
+        let current = source[kIOPSCurrentCapacityKey] as? Int,
+        let full = source[kIOPSMaxCapacityKey] as? Int,
+        full > 0, current >= 0 else { return nil }
+  percent = Int(min(100, Double(current) / Double(full) * 100).rounded())
+  cycles = Self.readCycles()
+  if source[kIOPSIsChargingKey] as? Bool == true { power = "正在充电" }
+  else if source[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue {
+   power = percent == 100 ? "已充满" : "已接电源，未充电"
+  } else { power = "使用电池" }
+ }
+ static func read() -> MacBattery? {
+  guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+        let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+  for source in sources {
+   if let data = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? Dict,
+      let battery = MacBattery(data) { return battery }
+  }
+  return nil
+ }
+}
+
+func statusIcon(_ state: State, _ percent: Int?) -> NSImage {
+ guard let percent else { return cat(state, 17) }
+ let face = cat(state, 15)
+ let image = NSImage(size:NSSize(width:22,height:22),flipped:false){ _ in
+  // Lower the ears a little so the gap to the ring matches the cheeks.
+  face.draw(in:NSRect(x:3.5,y:2.75,width:15,height:15))
+  guard let g=NSGraphicsContext.current?.cgContext else {return false}
+  g.saveGState()
+  defer {g.restoreGState()}
+  g.setLineWidth(1.5)
+  g.setLineCap(.round)
+  g.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
+  let track = CGRect(x:1.25,y:1.25,width:19.5,height:19.5)
+  g.strokeEllipse(in:track)
+  g.setStrokeColor(NSColor.white.cgColor)
+  if percent >= 100 {g.strokeEllipse(in:track)}
+  else if percent > 0 {
+   let start = CGFloat.pi/2
+   g.addArc(center:CGPoint(x:track.midX,y:track.midY),radius:track.width/2,startAngle:start,
+            endAngle:start-2*CGFloat.pi*CGFloat(percent)/100,clockwise:true)
+   g.strokePath()
+  }
+  return true
+ }
+ image.isTemplate=false
+ return image
+}
+
 final class CatApp: NSObject, NSApplicationDelegate {
- let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+ let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+ let batteryRow = NSMenuItem(), healthRow = NSMenuItem()
+ var batteryInfo: MacBattery?
+ var health: Int?
+ var healthPending = false
+ var nextHealthRead = Date.distantPast
+ var powerSource: CFRunLoopSource?
  let menu=NSMenu(), heading=NSMenuItem(), reason=NSMenuItem(), detail=NSMenuItem(), stamp=NSMenuItem()
  var last: Report?, busy=false, again=false
  var visibleState: State?
+ var batteryPercent: Int?
 
  func applicationDidFinishLaunching(_ notification:Notification) {
   if NSRunningApplication.runningApplications(withBundleIdentifier:"local.community.ClashCat").count>1 {NSApp.terminate(nil);return}
-  for row in [heading,reason,detail,stamp] {menu.addItem(row)}
+  for row in [heading,reason,detail,stamp,batteryRow,healthRow] {menu.addItem(row)}
   menu.addItem(.separator())
   func action(_ title:String,_ sel:Selector) {
    let entry=menu.addItem(withTitle:title,action:sel,keyEquivalent:"");entry.target=self
@@ -156,18 +260,58 @@ final class CatApp: NSObject, NSApplicationDelegate {
   action("打开 Clash Verge",#selector(openClash))
   menu.addItem(.separator());action("退出守网猫",#selector(quit))
   item.menu=menu
-  item.button?.title=""
+  item.button?.title = ""
   item.button?.imagePosition = .imageOnly
   item.button?.imageScaling = .scaleProportionallyDown
+  powerSource = IOPSNotificationCreateRunLoopSource({ context in
+   guard let context else { return }
+   Unmanaged<CatApp>.fromOpaque(context).takeUnretainedValue().updateBattery()
+  }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue()
+  if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes) }
+  updateBattery()
   display(Report(state:.warning,reason:"正在检测…"))
   NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(refresh),name:NSWorkspace.didWakeNotification,object:nil)
   refresh()
   let timer=Timer(timeInterval:5,repeats:true){[weak self] _ in self?.update(false)}
   timer.tolerance=0.6;RunLoop.main.add(timer,forMode:.common)
  }
+ func applicationWillTerminate(_ notification:Notification) {
+  if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
+ }
+ func updateBattery() {
+  let battery = MacBattery.read()
+  let cycleChanged = batteryInfo?.cycles != battery?.cycles
+  batteryInfo = battery
+  if batteryPercent != battery?.percent {
+   batteryPercent = battery?.percent
+   if let visibleState {item.button?.image=statusIcon(visibleState,batteryPercent)}
+  }
+  batteryRow.title = battery?.label ?? ""
+  batteryRow.isHidden = battery == nil
+  if battery == nil { health = nil; nextHealthRead = .distantPast }
+  updateHealthRow()
+  guard battery != nil, !healthPending, cycleChanged || Date() >= nextHealthRead else { return }
+  healthPending = true
+  DispatchQueue.global(qos:.utility).async { [weak self] in
+   let result = MacBattery.readHealth()
+   DispatchQueue.main.async { [weak self] in
+    guard let self else { return }
+    self.healthPending = false
+    guard self.batteryInfo != nil else { return }
+    self.health = result
+    self.nextHealthRead = Date().addingTimeInterval(result == nil ? 900 : 21600)
+    self.updateHealthRow()
+   }
+  }
+ }
+ func updateHealthRow() {
+  healthRow.title = batteryInfo?.healthLabel(health) ?? ""
+  healthRow.isHidden = healthRow.title.isEmpty
+  updateDescription()
+ }
  func display(_ r:Report) {
   if visibleState != r.state {
-   item.button?.image=cat(r.state)
+   item.button?.image=statusIcon(r.state,batteryPercent)
    let menuImage=cat(r.state,18)
    menuImage.isTemplate=true
    heading.image=menuImage
@@ -176,7 +320,10 @@ final class CatApp: NSObject, NSApplicationDelegate {
   heading.title="守网猫   ·   "+r.state.title
   reason.title=r.reason;detail.title=r.detail;detail.isHidden=r.detail.isEmpty
   stamp.title="出口检测  "+(r.stamp.map{DateFormatter.localizedString(from:$0,dateStyle:.none,timeStyle:.medium)} ?? "—")
-  let description=heading.title+"\n"+r.reason
+  updateDescription()
+ }
+ func updateDescription() {
+  let description=[heading.title,reason.title,batteryRow.title,healthRow.title].filter { !$0.isEmpty }.joined(separator:"\n")
   item.button?.toolTip=description
   item.button?.setAccessibilityLabel(description)
  }
@@ -221,7 +368,7 @@ final class CatApp: NSObject, NSApplicationDelegate {
    last=nil;refresh();break
   }
  }
- @objc func refresh(){update(true)}
+ @objc func refresh(){updateBattery();update(true)}
  @objc func openClash(){NSWorkspace.shared.open(URL(fileURLWithPath:"/Applications/Clash Verge.app"))}
  @objc func quit(){NSApp.terminate(nil)}
 }
@@ -248,8 +395,9 @@ func preview() -> NSImage {
   let names=["连接正常", "代理异常", "未运行"]
   for state in State.allCases {
    let center=CGFloat(state.rawValue*152+76)
-   cat(state,76).draw(in:NSRect(x:center-38,y:68,width:76,height:76))
-   cat(state).draw(in:NSRect(x:center-11,y:39,width:22,height:22))
+   let icon = statusIcon(state,[80,45,15][state.rawValue])
+   icon.draw(in:NSRect(x:center-38,y:70,width:76,height:76))
+   icon.draw(in:NSRect(x:center-11,y:37,width:22,height:22))
    let title=NSAttributedString(string:names[state.rawValue],
          attributes:[.foregroundColor:NSColor.white,.font:NSFont.systemFont(ofSize:13,weight:.medium)])
    title.draw(at:NSPoint(x:center-title.size().width/2,y:13))
@@ -259,6 +407,12 @@ func preview() -> NSImage {
 }
 
 // Offline modes return before allocating an application, status item or timer.
+if CommandLine.arguments.contains("--battery") {
+ if let b = MacBattery.read() {
+  print([b.label,b.healthLabel(MacBattery.readHealth())].filter { !$0.isEmpty }.joined(separator:"\n"))
+ } else { print("无内置电池") }
+ exit(0)
+}
 if let index=CommandLine.arguments.firstIndex(of:"--preview") {
  let path=CommandLine.arguments.dropFirst(index+1).first ?? "preview.png"
  try png(preview(),912).write(to:URL(fileURLWithPath:path),options:.atomic)
